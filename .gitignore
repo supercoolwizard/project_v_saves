@@ -6,3 +6,4 @@ __pycache__/
 checkpoints
 archive_of_checkpoints
 def_not_stolen_transunet.ipynb
+my_models/test_medical.ipynb
