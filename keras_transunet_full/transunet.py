@@ -1,9 +1,10 @@
 import keras
 import numpy as np
 from keras import layers, ops
+from vit_layers_custom import *
 
 from medicai.layers import ResizingND
-from medicai.models.vit.vit_layers import ViTEncoderBlock, ViTPatchingAndEmbedding
+from medicai.models.vit.vit_layers import ViTPatchingAndEmbedding
 from medicai.utils import (
     DescribeMixin,
     get_act_layer,
@@ -42,7 +43,7 @@ class TransUNet(keras.Model, DescribeMixin):
         input_shape=None,
         encoder_name=None,
         encoder=None,
-        encoder_depth=5,
+        encoder_depth=4,
         num_classes=1,
         classifier_activation=None,
         num_vit_layers=12,
@@ -179,11 +180,11 @@ class TransUNet(keras.Model, DescribeMixin):
 
         encoder_output = encoded_patches
         for i in range(num_vit_layers):
-            encoder_output = ViTEncoderBlock(
+            encoder_output = ViTEncoderBlockCustom(
                 num_heads=num_heads,
                 hidden_dim=embed_dim,
                 mlp_dim=mlp_dim,
-                dropout_rate=dropout_rate,
+                dropout_rate=0.,
                 name=f"transunet_vit_encoder_block_{i + 1}",
             )(encoder_output)
 
@@ -258,13 +259,13 @@ class TransUNet(keras.Model, DescribeMixin):
 
     def build_decoder(
         self,
-        encoder_output,
-        cnn_features,
-        final_cnn_feature,
+        encoder_output, # This is the (B, N, C) output from ViT
+        cnn_features,   # Skip connections [P1, P2, P3, P4]
+        final_cnn_feature, # P5 feature map
         num_heads,
         embed_dim,
         num_classes,
-        num_queries,
+        num_queries, # We will ignore this
         mlp_dim,
         dropout_rate,
         spatial_dims,
@@ -272,218 +273,62 @@ class TransUNet(keras.Model, DescribeMixin):
         decoder_activation,
     ):
         """
-        Builds the hybrid decoder, which consists of a transformer-based
-        refinement loop and a U-Net style upsampling path.
+        Fixed build_decoder for Ink Segmentation: 
+        Converts Transformer tokens back to a 3D grid and uses 
+        High-Resolution Skip Connections.
         """
 
-        # Step 1: Initialize Learnable Queries.
-        # These queries act as "segmentation concepts" and will be refined over
-        # the course of the decoder.
-        current_queries = LearnableQueries(num_queries, embed_dim)(
-            encoder_output
-        )  # Initial queries
+        # 1. Reshape ViT output back to spatial grid
+        # For input 160^3 and depth 5, the bottleneck is 5^3
+        # For input 160^3 and depth 4, the bottleneck is 10^3
+        grid_shape = final_cnn_feature.shape[1:-1] 
+        x = layers.Reshape((*grid_shape, embed_dim), name="vit_to_spatial")(encoder_output)
 
-        # Step 2: Project CNN features for decoder skip connections
-        # Project the intermediate CNN features to the
-        # transformer's embedding dimension.
-        projected_features = []
-        for i, feat in enumerate(cnn_features):
-            proj_feat = get_conv_layer(
-                spatial_dims=spatial_dims,
-                layer_type="conv",
-                filters=embed_dim,
-                kernel_size=1,
-                name=f"proj_cnn_{i}",
-            )(feat)
-            proj_feat_norm = get_norm_layer(layer_type="group", name=f"proj_cnn_group_norm_{i}")(
-                proj_feat
-            )
-            projected_features.append(proj_feat_norm)
-
-        # Step 3: Initial Coarse Prediction
-        # Generate an initial coarse mask prediction by performing a dot product
-        # between the learnable queries (F) and the global transformer context (E).
-        # Paper notation: M_0 = F^T * E
-        initial_coarse_logits = layers.Dot(axes=(2, 2))([current_queries, encoder_output])
-        current_coarse_mask = layers.Activation("sigmoid", name="initial_coarse_mask")(
-            initial_coarse_logits
-        )
-
-        # Step 4: Coarse-to-Fine Refinement Loop
-        # This loop iterates through the CNN feature maps in reverse order (P4 -> P3 -> P2 -> P1),
-        # refining the queries and mask at each step.
-        for t, cnn_feature in enumerate(reversed(projected_features)):  # [P4, P3, P2, P1]
-            level_name = f"level_{t}"  # level_0 (P4), level_1 (P3), level_2 (P2), level_3 (P1)
-
-            # Step 4a: Prepare CNN features for cross-attention
-            # Flatten the spatial dimensions of the CNN feature map into a sequence of tokens.
-            P_t = self.flatten_spatial_to_tokens(cnn_feature, embed_dim=embed_dim)
-            current_num_tokens = ops.shape(P_t)[1]
-
-            # Step 4b: Create an attention mask from the previous coarse prediction
-            # The previous coarse mask (M_(t-1)) is resized to match the number of tokens
-            # in the current CNN feature map (P_t). This mask guides the cross-attention
-            resized_mask = layers.Resizing(
-                height=ops.shape(current_coarse_mask)[1],
-                width=current_num_tokens,
-                interpolation="nearest",
-                name=f"mask_resize_{level_name}",
-            )(current_coarse_mask[..., None])
-            resized_mask = ops.squeeze(resized_mask, axis=-1)
-
-            # The mask is converted to a format suitable for Keras's MultiHeadAttention,
-            # where large negative values effectively "mask out" tokens.
-            attention_mask = layers.Lambda(
-                lambda x: ops.where(x > 0.5, 0.0, -1e9), name=f"attention_mask_{level_name}"
-            )(resized_mask)
-
-            # Step 4c: Masked Cross-Attention
-            # The current queries (F_t) perform a masked cross-attention on the CNN feature tokens (P_t).
-            # This refines the queries by incorporating local, fine-grained information.
-            refined_queries = MaskedCrossAttention(
-                embed_dim=embed_dim,
-                num_heads=num_heads,
-                mlp_dim=mlp_dim,
-                dropout_rate=dropout_rate,
-                name=f"masked_xattn_{level_name}",
-            )([current_queries, P_t, attention_mask])
-
-            # Step 4d: Update current queries and coarse mask
-            # The queries are updated with the refined output from the cross-attention.
-            current_queries = refined_queries
-
-            # A new, more refined coarse mask (M_t) is generated from the updated queries
-            # and the global transformer context (E).
-            current_coarse_logits = layers.Dot(axes=(2, 2))([current_queries, encoder_output])
-            current_coarse_mask = layers.Activation("sigmoid", name=f"coarse_mask_{level_name}")(
-                current_coarse_logits
-            )
-
-        # Step 5: Final Predictions from Refined Queries
-        # After the refinement loop, the final queries are used to produce two outputs:
-        # a class prediction for each query, and a final mask prediction.
-
-        # Class prediction: maps each query to a class probability.
-        # Paper notation: Class logits
-        class_logits = layers.Dense(num_classes, name="class_prediction")(current_queries)
-
-        # Final mask prediction: maps each query to a spatial mask.
-        final_mask_logits = layers.Dot(axes=(2, 2))(
-            [current_queries, encoder_output]  # Ground in global context
-        )
-        final_mask = layers.Activation("sigmoid", name="final_mask")(final_mask_logits)
-
-        # Step 6: Combine Masks with Class Predictions
-        # The final segmentation map is produced by combining the per-query class
-        # predictions with their corresponding spatial masks.
-        final_output = self.combine_masks_and_classes(final_mask, class_logits, final_cnn_feature)
-
-        # Step 7: U-Net style upsampling path
-        # This final path uses standard convolutions and upsampling to refine the
-        # combined output and leverage the CNN skip connections [P1, P2, P3, P4].
+        # 2. Initial projection to align with decoder filters
         x = get_conv_layer(
             spatial_dims=spatial_dims,
             layer_type="conv",
             filters=decoder_filters[0],
             kernel_size=3,
             padding="same",
-            name="decoder_proj_0",
-        )(final_output)
+            name="decoder_init_conv"
+        )(x)
 
-        # Iterate from deepest skip (last element) to shallowest (first)
+        # 3. Dense Upsampling Loop (The U-Net Path)
+        # We iterate through skip connections (P4 -> P1) 
         for i, (skip, filters) in enumerate(
             zip(reversed(cnn_features), decoder_filters[1:]), start=1
         ):
             pyramid_level = len(cnn_features) - i + 1
+            
+            # Upsample current features
             x = ResizingND(
                 scale_factor=2,
-                interpolation="bilinear" if spatial_dims == 2 else "trilinear",
-                name=f"upsample_to_p{pyramid_level}",
+                interpolation="trilinear" if spatial_dims == 3 else "bilinear",
+                name=f"upsample_p{pyramid_level}"
             )(x)
-            x = layers.Concatenate(axis=-1, name=f"concat_with_p{pyramid_level}")([x, skip])
+
+            # 4. Feature Fusion (Crucial for Ink)
+            # Instead of queries, we concatenate the SEResNeXt features 
+            # which contain the high-res texture information.
+            x = layers.Concatenate(axis=-1, name=f"concat_p{pyramid_level}")([x, skip])
+            
+            # Refine fused features
             x = get_conv_layer(
                 spatial_dims=spatial_dims,
                 layer_type="conv",
                 filters=filters,
                 kernel_size=3,
-                strides=1,
                 padding="same",
-                activation=None,
-                name=f"decoder_conv_{pyramid_level}",
+                name=f"refine_p{pyramid_level}"
             )(x)
-            x = get_act_layer(layer_type=decoder_activation, name=f"decoder_act_{pyramid_level}")(x)
+            x = get_act_layer(layer_type=decoder_activation)(x)
 
-        # Final upsample to restore full resolution
+        # 5. Final Restoration to Input Resolution
         x = ResizingND(
             scale_factor=2,
-            interpolation="bilinear" if spatial_dims == 2 else "trilinear",
-            name="final_upsample",
+            interpolation="trilinear" if spatial_dims == 3 else "bilinear",
+            name="final_upsample_to_full_res"
         )(x)
 
         return x
-
-    @staticmethod
-    def flatten_spatial_to_tokens(x, embed_dim=None):
-        """Flatten spatial dims to tokens (B, N, C)."""
-        if embed_dim is None:
-            embed_dim = x.shape[-1]
-        return layers.Reshape((-1, embed_dim))(x)
-
-    def combine_masks_and_classes(self, mask_predictions, class_predictions, spatial_reference):
-        """
-        Combine mask predictions and class predictions to produce final segmentation output.
-
-        This method handles both 2D and 3D inputs by dynamically adjusting the spatial dimensions
-        and einsum operation based on the input shape.
-
-        Args:
-            mask_predictions: Tensor of shape (batch_size, num_queries, num_spatial_tokens)
-                containing mask logits for each query.
-            class_predictions: Tensor of shape (batch_size, num_queries, num_classes)
-                containing class logits for each query.
-            spatial_reference: Tensor with target spatial shape used for reference.
-
-        Returns:
-            final_output: Tensor of shape (batch_size, *spatial_dims, num_classes)
-                containing the final segmentation probabilities.
-        """
-        num_queries = ops.shape(mask_predictions)[1]
-        num_classes = ops.shape(class_predictions)[2]
-
-        # Get target spatial shape from reference tensor
-        spatial_shape = ops.shape(spatial_reference)[1:-1]  # Exclude batch and channel dimensions
-        spatial_dims = len(spatial_shape)  # 2 for 2D, 3 for 3D
-
-        target_elements = int(ops.prod(spatial_shape))  # Total spatial elements (H*W or D*H*W)
-        actual_elements = ops.shape(mask_predictions)[2]
-
-        # Reshape mask predictions to match target spatial dimensions
-        if actual_elements != target_elements:
-            # Resize mask predictions to match target using a dense layer
-            mask_predictions = layers.Dense(target_elements, name="mask_resize")(mask_predictions)
-
-        # Reshape to spatial dimensions: (batch, queries, *spatial_dims)
-        mask_spatial = layers.Reshape(
-            (num_queries,) + tuple(spatial_shape), name="reshape_masks_spatial"
-        )(mask_predictions)
-
-        # Get class probabilities using softmax
-        class_probs = layers.Softmax(axis=-1, name="class_probabilities")(class_predictions)
-
-        # Combine masks with class probabilities using einsum
-        # The einsum pattern depends on whether we're working with 2D or 3D data
-        einsum_pattern = (
-            f"bi{'d' if spatial_dims == 3 else ''}hw,bik->b{'d' if spatial_dims == 3 else ''}hwk"
-        )
-
-        final_output = layers.Lambda(
-            lambda inputs: ops.einsum(einsum_pattern, inputs[0], inputs[1]),
-            output_shape=lambda input_shape: (
-                input_shape[0][0],  # batch size
-                *tuple(spatial_shape),  # spatial dimensions (D,H,W or H,W)
-                num_classes,  # number of classes
-            ),
-            name=f"combine_masks_classes_{spatial_dims}d",
-        )([mask_spatial, class_probs])
-
-        return final_output

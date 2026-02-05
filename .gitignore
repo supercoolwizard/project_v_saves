@@ -9,3 +9,4 @@ def_not_stolen_transunet.ipynb
 my_models/test_medical.ipynb
 
 Ignored/
+helper_files/logs_helper/logs
