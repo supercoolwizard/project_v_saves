@@ -4,7 +4,6 @@ from keras import layers, ops
 from vit_layers_custom import *
 
 from medicai.layers import ResizingND
-from medicai.models.vit.vit_layers import ViTPatchingAndEmbedding
 from medicai.utils import (
     DescribeMixin,
     get_act_layer,
@@ -14,8 +13,6 @@ from medicai.utils import (
     resolve_encoder,
     validate_activation,
 )
-
-from .transunet_layers import LearnableQueries, MaskedCrossAttention
 
 
 @keras.saving.register_keras_serializable(package="transunet")
@@ -168,7 +165,7 @@ class TransUNet(keras.Model, DescribeMixin):
         )
 
         # Transformer Encoder
-        encoded_patches = ViTPatchingAndEmbedding(
+        encoded_patches = ViTPatchingAndEmbeddingCustom(
             image_size=final_cnn_feature.shape[1:-1],
             patch_size=patch_size,
             hidden_dim=embed_dim,
